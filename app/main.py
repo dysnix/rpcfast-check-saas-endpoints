@@ -1,13 +1,15 @@
 import asyncio
 import json
 import re
+from typing import Annotated
 
 import grpc
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 from sse_starlette.sse import EventSourceResponse
 
 from app.checks.aperture_txstream import (
@@ -26,6 +28,13 @@ from app.endpoints import resolve_endpoints
 CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 VALID_ENDPOINT_TYPES = {"saas", "saas-devnet", "dedicated"}
 
+# Tokens are forwarded as headers/metadata and may become metric labels upstream,
+# so reject junk before contacting any endpoint. Generated SaaS keys are
+# alphanumeric and at most 100 chars; "_" and "-" also admit UUID and URL-safe tokens.
+Token = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
+# Empty is allowed: it means "reuse http_token"
+OptionalToken = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{0,128}$")]
+
 
 def format_error(e: Exception) -> str:
     if isinstance(e, grpc.aio.AioRpcError):
@@ -39,12 +48,20 @@ def format_error(e: Exception) -> str:
 app = FastAPI(title="RPCFast Endpoint Checker")
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    # The default handler echoes the rejected input: that would return API keys in
+    # full, and fails with a 500 on input that cannot be encoded as UTF-8.
+    detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
 class CheckRequest(BaseModel):
-    http_token: str
+    http_token: Token
     endpoint_type: str = "saas"
     client_id: str | None = None
-    yellowstone_token: str | None = None
-    shredstream_token: str | None = None
+    yellowstone_token: OptionalToken | None = None
+    shredstream_token: OptionalToken | None = None
 
 
 @app.post("/api/check")
